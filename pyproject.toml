@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "talora-outreach"
+version = "0.1.0"
+description = "Talora outbound outreach MVP for local businesses"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "beautifulsoup4>=4.12.3",
+  "fastapi>=0.116.0",
+  "google-api-python-client>=2.179.0",
+  "google-auth>=2.40.0",
+  "google-auth-httplib2>=0.2.0",
+  "httpx>=0.28.1",
+  "svix>=1.63.0",
+  "uvicorn>=0.35.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4.1",
+  "pytest-mock>=3.14.1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/talora_outreach"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
