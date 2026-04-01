@@ -50,7 +50,9 @@ class OpenAIClient:
             system=(
                 "Clasificá respuestas de outreach en uno de estos valores exactos: "
                 "interesado, no_interesado, respuesta_operativa/consulta, auto_reply. "
-                "Respondé sólo JSON con key reply_class."
+                "Respondé sólo JSON con keys: reply_class, confidence, reason, next_action, selected_slot_iso. "
+                "confidence debe ser un número entre 0 y 1. "
+                "selected_slot_iso puede ser null si el texto no confirma un horario exacto."
             ),
             user=f"Texto: {message_text}",
         )

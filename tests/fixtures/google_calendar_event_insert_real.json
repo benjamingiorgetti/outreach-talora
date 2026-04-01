@@ -1,0 +1,17 @@
+{
+  "id": "evt_56eac5d8b0",
+  "htmlLink": "https://calendar.google.com/calendar/event?eid=evt_56eac5d8b0",
+  "start": {
+    "dateTime": "2026-04-02T14:00:00Z",
+    "timeZone": "America/Argentina/Buenos_Aires"
+  },
+  "end": {
+    "dateTime": "2026-04-02T14:30:00Z",
+    "timeZone": "America/Argentina/Buenos_Aires"
+  },
+  "extendedProperties": {
+    "private": {
+      "booking_attempt_token": "token_1e6da41a23"
+    }
+  }
+}

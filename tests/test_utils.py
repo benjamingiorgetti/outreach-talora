@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
-from talora_outreach.copywriting import heuristic_reply_classification
 from talora_outreach.models import ReplyClass
+from talora_outreach.replies import heuristic_reply_classification
 from talora_outreach.utils import compute_followup_due, dedupe_key
 
 

@@ -1,0 +1,19 @@
+{
+  "calendars": {
+    "calendar-id": {
+      "busy": [
+        {
+          "start": "2026-04-02T14:15:00Z",
+          "end": "2026-04-02T15:00:00Z"
+        },
+        {
+          "start": "2026-04-03T14:00:00Z",
+          "end": "2026-04-03T14:30:00Z"
+        }
+      ]
+    }
+  },
+  "timeMin": "2026-04-02T12:00:00Z",
+  "timeMax": "2026-04-04T12:00:00Z",
+  "timeZone": "America/Argentina/Buenos_Aires"
+}
