@@ -1,0 +1,9 @@
+{
+  "type": "message.bounced",
+  "bounce": {
+    "message_id": "msg_f7d0c2be91",
+    "thread_id": "thr_4e98b1c2d3",
+    "created_at": "2026-04-01T18:05:00Z",
+    "reason": "Mailbox unavailable"
+  }
+}

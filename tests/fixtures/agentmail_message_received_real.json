@@ -1,0 +1,17 @@
+{
+  "type": "message.received",
+  "message": {
+    "message_id": "msg_0b6e41ac3d",
+    "thread_id": "thr_4e98b1c2d3",
+    "text": "Me interesa conocer más. ¿Qué horarios tenés?",
+    "html": "<div>Me interesa conocer más. ¿Qué horarios tenés?</div>",
+    "created_at": "2026-04-01T18:00:00Z",
+    "from": {
+      "email": "user-10f4d3a2@example.test",
+      "name": "name_2f6182d7d8"
+    }
+  },
+  "thread": {
+    "id": "thr_4e98b1c2d3"
+  }
+}

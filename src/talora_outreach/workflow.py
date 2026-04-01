@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 
+from talora_outreach.clients.agentmail import extract_inbound_content
 from talora_outreach.copywriting import truncate_excerpt
 from talora_outreach.enrichment import enrich_website
-from talora_outreach.models import DEFAULT_KEYWORDS, DEFAULT_ZONES, LeadRecord, LeadStatus, ReplyClass
+from talora_outreach.models import BookingStatus, DEFAULT_KEYWORDS, DEFAULT_ZONES, LeadRecord, LeadStatus, MessageRecord, ReplyClass, ThreadRecord
 from talora_outreach.utils import compute_followup_due, dedupe_key, isoformat, jitter_seconds, parse_datetime, utc_now
 
 
@@ -133,8 +135,19 @@ def run_send_queue(runtime, limit: int | None = None, sleep_fn=None, jitter_fn=N
                 "sent_at": isoformat(sent_at),
                 "followup_due_at": isoformat(followup_due),
                 "thread_id": result.thread_id,
+                "last_message_id": result.message_id,
                 "last_event": "message.sent",
             },
+        )
+        runtime.sheets.upsert_thread(
+            ThreadRecord(
+                thread_id=result.thread_id,
+                lead_id=lead.lead_id,
+                thread_state="sent",
+                last_message_id=result.message_id,
+                last_outbound_at=isoformat(sent_at),
+                message_count="1",
+            )
         )
         runtime.sheets.append_log("INFO", "send_queue.sent", {"lead_id": lead.lead_id, "thread_id": result.thread_id})
         sent += 1
@@ -162,19 +175,30 @@ def run_followups(runtime, limit: int | None = None) -> int:
         candidates = candidates[:limit]
     sent = 0
     for lead in candidates:
-        runtime.agentmail.reply_to_thread(
+        result = runtime.agentmail.reply_to_thread(
             thread_id=lead.thread_id,
             text=lead.body_followup_1,
             from_name=settings.get("from_name", runtime.settings.from_name),
             labels=["talora-outreach"],
         )
+        thread = runtime.sheets.find_thread_by_id(lead.thread_id) or ThreadRecord(thread_id=lead.thread_id, lead_id=lead.lead_id)
         runtime.sheets.update_lead(
             lead.lead_id,
             {
                 "status": LeadStatus.FOLLOWUP_SENT.value,
                 "followup_sent_at": isoformat(utc_now()),
+                "last_message_id": result.message_id,
                 "last_event": "followup.sent",
             },
+        )
+        runtime.sheets.upsert_thread(
+            replace(
+                thread,
+                thread_state="followup_sent",
+                last_message_id=result.message_id,
+                last_outbound_at=isoformat(utc_now()),
+                message_count=str(int(thread.message_count or "0") + 1),
+            )
         )
         runtime.sheets.append_log("INFO", "followup.sent", {"lead_id": lead.lead_id})
         sent += 1
@@ -183,31 +207,7 @@ def run_followups(runtime, limit: int | None = None) -> int:
 
 def apply_webhook_event(runtime, event_type: str, payload: dict) -> None:
     if event_type == "message.received":
-        message = payload.get("message", {})
-        thread = payload.get("thread", {})
-        thread_id = thread.get("thread_id") or thread.get("id") or message.get("thread_id") or ""
-        if not thread_id:
-            return
-        lead = runtime.sheets.find_lead_by_thread(thread_id)
-        if not lead:
-            return
-        text = message.get("text") or message.get("body") or ""
-        reply_class = runtime.copy_service.classify_reply(text)
-        status = {
-            ReplyClass.INTERESTED: LeadStatus.REPLIED_INTERESTED,
-            ReplyClass.NOT_INTERESTED: LeadStatus.REPLIED_NOT_INTERESTED,
-            ReplyClass.OPERATIONAL: LeadStatus.SENT,
-            ReplyClass.AUTO_REPLY: LeadStatus.AUTO_REPLY,
-        }[reply_class]
-        runtime.sheets.update_lead(
-            lead.lead_id,
-            {
-                "status": status.value,
-                "last_event": event_type,
-                "reply_class": reply_class.value,
-                "reply_excerpt": truncate_excerpt(text),
-            },
-        )
+        _handle_message_received(runtime, payload)
         return
     event_map = {
         "message.sent": ("send", None, "message.sent"),
@@ -230,4 +230,185 @@ def apply_webhook_event(runtime, event_type: str, payload: dict) -> None:
     updates = {"last_event": last_event}
     if forced_status:
         updates["status"] = forced_status
+        if forced_status in {LeadStatus.BOUNCED.value, LeadStatus.COMPLAINED.value}:
+            updates["booking_status"] = BookingStatus.FAILED.value
     runtime.sheets.update_lead(lead.lead_id, updates)
+
+
+def _handle_message_received(runtime, payload: dict) -> None:
+    message = payload.get("message", {})
+    thread = payload.get("thread", {})
+    thread_id = thread.get("thread_id") or thread.get("id") or message.get("thread_id") or ""
+    if not thread_id:
+        return
+    lead = runtime.sheets.find_lead_by_thread(thread_id)
+    if not lead:
+        return
+    content = extract_inbound_content(message)
+    raw_text = content["raw_text"]
+    message_id = message.get("message_id") or message.get("id") or ""
+    received_at = message.get("received_at") or message.get("created_at") or isoformat(utc_now())
+    dedupe_token = _message_dedupe_key(message_id, thread_id, raw_text or content["html"])
+    if runtime.sheets.message_already_processed(dedupe_token):
+        return
+
+    active_booking = runtime.sheets.find_active_booking_by_thread(thread_id)
+    analysis = runtime.reply_service.analyze(raw_text, proposed_slots=active_booking.proposed_slots() if active_booking else [])
+    runtime.sheets.append_message(
+        MessageRecord(
+            message_id=message_id or dedupe_token,
+            thread_id=thread_id,
+            lead_id=lead.lead_id,
+            direction="inbound",
+            event_type="message.received",
+            raw_text=analysis.raw_text,
+            normalized_text=analysis.normalized_text,
+            excerpt=truncate_excerpt(analysis.raw_text or content["html"]),
+            received_at=received_at,
+            processed_at=isoformat(utc_now()),
+            dedupe_key=dedupe_token,
+        )
+    )
+    thread_record = runtime.sheets.find_thread_by_id(thread_id) or ThreadRecord(thread_id=thread_id, lead_id=lead.lead_id)
+    runtime.sheets.upsert_thread(
+        replace(
+            thread_record,
+            thread_state="received",
+            last_message_id=message_id or dedupe_token,
+            last_inbound_at=received_at,
+            message_count=str(int(thread_record.message_count or "0") + 1),
+        )
+    )
+
+    analysis = _apply_kill_switches(runtime, analysis)
+    lead_updates = {
+        "last_event": "message.received",
+        "last_message_id": message_id or dedupe_token,
+        "reply_class": analysis.reply_class.value,
+        "reply_confidence": f"{analysis.confidence:.2f}",
+        "next_action": analysis.next_action,
+        "reply_excerpt": truncate_excerpt(analysis.raw_text or content["html"]),
+    }
+
+    if analysis.reply_class == ReplyClass.NOT_INTERESTED:
+        runtime.sheets.update_lead(
+            lead.lead_id,
+            {
+                **lead_updates,
+                "status": LeadStatus.REPLIED_NOT_INTERESTED.value,
+                "booking_status": BookingStatus.FAILED.value,
+            },
+        )
+        return
+    if analysis.reply_class == ReplyClass.AUTO_REPLY:
+        runtime.sheets.update_lead(
+            lead.lead_id,
+            {
+                **lead_updates,
+                "status": LeadStatus.AUTO_REPLY.value,
+            },
+        )
+        return
+
+    if analysis.needs_human_review:
+        runtime.sheets.update_lead(
+            lead.lead_id,
+            {
+                **lead_updates,
+                "status": LeadStatus.MANUAL_REVIEW.value,
+                "needs_human_review": "YES",
+                "booking_status": BookingStatus.MANUAL_REVIEW.value,
+                "next_action": "manual_review",
+            },
+        )
+        runtime.sheets.append_log("INFO", "reply.manual_review", {"lead_id": lead.lead_id, "reason": analysis.reason})
+        return
+
+    if analysis.selected_slot_iso_candidate and active_booking and analysis.confidence >= runtime.settings.reply_confidence_threshold:
+        updated_booking = runtime.booking_service.confirm_booking(
+            lead,
+            thread_id=thread_id,
+            selected_slot_iso=analysis.selected_slot_iso_candidate,
+            booking_attempt_token=active_booking.booking_attempt_token,
+        )
+        runtime.sheets.update_lead(
+            lead.lead_id,
+            {
+                **lead_updates,
+                "status": LeadStatus.BOOKED.value,
+                "booking_status": updated_booking.status.value,
+                "calendar_event_id": updated_booking.calendar_event_id,
+            },
+        )
+        runtime.sheets.append_log("INFO", "booking.confirmed", {"lead_id": lead.lead_id, "thread_id": thread_id})
+        return
+
+    if analysis.reply_class == ReplyClass.INTERESTED and analysis.confidence >= runtime.settings.reply_confidence_threshold:
+        updated_booking = runtime.booking_service.propose_slots(lead, thread_id=thread_id)
+        runtime.sheets.update_lead(
+            lead.lead_id,
+            {
+                **lead_updates,
+                "status": LeadStatus.BOOKING_PENDING.value,
+                "booking_status": updated_booking.status.value,
+                "needs_human_review": "",
+            },
+        )
+        runtime.sheets.append_log("INFO", "booking.slots_proposed", {"lead_id": lead.lead_id, "thread_id": thread_id})
+        return
+
+    if analysis.reply_class == ReplyClass.INTERESTED and analysis.confidence >= 0.75:
+        runtime.sheets.update_lead(
+            lead.lead_id,
+            {
+                **lead_updates,
+                "status": LeadStatus.MANUAL_REVIEW.value,
+                "needs_human_review": "YES",
+                "booking_status": BookingStatus.MANUAL_REVIEW.value,
+            },
+        )
+        runtime.sheets.append_log("INFO", "reply.manual_review", {"lead_id": lead.lead_id, "reason": analysis.reason})
+        return
+
+    runtime.sheets.update_lead(
+        lead.lead_id,
+        {
+            **lead_updates,
+            "status": lead.status.value,
+            "needs_human_review": "",
+        },
+    )
+
+
+def _message_dedupe_key(message_id: str, thread_id: str, raw_text: str) -> str:
+    if message_id:
+        return message_id
+    basis = f"{thread_id}:{truncate_excerpt(raw_text, length=120)}"
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def _apply_kill_switches(runtime, analysis):
+    if runtime.settings.force_manual_review and analysis.reply_class not in {ReplyClass.NOT_INTERESTED, ReplyClass.AUTO_REPLY}:
+        return replace(
+            analysis,
+            reason="kill_switch_force_manual_review",
+            next_action="manual_review",
+            needs_human_review=True,
+            selected_slot_iso_candidate=None,
+        )
+    if not runtime.settings.auto_reply_enabled and analysis.reply_class == ReplyClass.INTERESTED and not analysis.selected_slot_iso_candidate:
+        return replace(
+            analysis,
+            reason="kill_switch_auto_reply_disabled",
+            next_action="manual_review",
+            needs_human_review=True,
+        )
+    if not runtime.settings.auto_booking_enabled and analysis.selected_slot_iso_candidate:
+        return replace(
+            analysis,
+            reason="kill_switch_auto_booking_disabled",
+            next_action="manual_review",
+            needs_human_review=True,
+            selected_slot_iso_candidate=None,
+        )
+    return analysis

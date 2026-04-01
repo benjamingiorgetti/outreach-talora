@@ -2,7 +2,7 @@
 
 ## Objetivo
 Poner operativo el MVP de outreach de Talora para correr un ciclo real:
-`discovery -> enrichment -> review -> send -> follow-up -> reply detection`
+`discovery -> enrichment -> review -> send -> follow-up -> reply detection -> slot proposal -> booking`
 
 ## Stack
 - Discovery: `Google Places API (New)`
@@ -10,6 +10,7 @@ Poner operativo el MVP de outreach de Talora para correr un ciclo real:
 - Mail infra: `AgentMail`
 - App / webhooks: `FastAPI`
 - Copy / clasificación: `OpenAI` opcional, con fallback local
+- Booking: `Google Calendar`
 
 ## 1. Prerrequisitos
 - Dominio o subdominio listo: `outreach.talora.vip`
@@ -36,6 +37,9 @@ Crear una spreadsheet y asegurarse de que el servicio pueda crear o validar esta
 - `Templates`
 - `Logs`
 - `Settings`
+- `Threads`
+- `Messages`
+- `Bookings`
 
 ### Recomendación operativa
 - Crear una spreadsheet nueva sólo para este MVP
@@ -76,6 +80,7 @@ Variables mínimas obligatorias:
 - `GOOGLE_PLACES_API_KEY`
 - `GOOGLE_SHEETS_SPREADSHEET_ID`
 - `GOOGLE_SERVICE_ACCOUNT_JSON`
+- `GOOGLE_CALENDAR_ID`
 - `AGENTMAIL_API_KEY`
 - `AGENTMAIL_INBOX_ID`
 - `AGENTMAIL_WEBHOOK_SECRET`
@@ -84,6 +89,14 @@ Variables mínimas obligatorias:
 Opcional:
 - `OPENAI_API_KEY`
 - `OPENAI_MODEL`
+- `BOOKING_TIMEZONE`
+- `BOOKING_DURATION_MINUTES`
+- `BOOKING_HORIZON_DAYS`
+- `BOOKING_SLOT_COUNT`
+- `REPLY_CONFIDENCE_THRESHOLD`
+- `AUTO_REPLY_ENABLED`
+- `AUTO_BOOKING_ENABLED`
+- `FORCE_MANUAL_REVIEW`
 
 ## 6. Instalación local
 ```bash
@@ -151,6 +164,18 @@ python -m talora_outreach.jobs.followups --limit 10
 python -m talora_outreach.jobs.smoke_test --keyword peluquería --zone Palermo --max-results 5 --copy-limit 5
 ```
 
+### Demo scenario 100% local
+```bash
+. .venv/bin/activate
+python -m talora_outreach.jobs.demo_scenario --json
+```
+
+### Debug report
+```bash
+. .venv/bin/activate
+python -m talora_outreach.jobs.debug_report --lead-id lead-123
+```
+
 ## 9. Secuencia operativa recomendada
 ### Primer smoke test
 - Correr discovery sobre una sola keyword y zona
@@ -173,6 +198,38 @@ python -m talora_outreach.jobs.smoke_test --keyword peluquería --zone Palermo -
 - Aprobar leads manualmente
 - Dejar que `send_queue` procese
 - Ejecutar `followups` periódicamente
+- Revisar `Messages` y `Bookings` para replies ambiguos o casos en `manual_review`
+
+### Booking semi-automático
+- Si una respuesta interesada llega con `confidence >= 0.85`, el sistema propone slots automáticamente
+- Si la respuesta confirma exactamente uno de los slots ofrecidos, crea el evento en Calendar
+- Si la confianza cae entre `0.75` y `0.84`, el lead pasa a `manual_review`
+- Si la respuesta es ambigua o el slot no coincide exactamente, revisar manualmente antes de reintentar
+
+### Kill switches
+- `AUTO_REPLY_ENABLED=false`: frena propuestas de slots y confirmaciones por email, pero sigue registrando y clasificando replies
+- `AUTO_BOOKING_ENABLED=false`: permite detectar interés y hasta proponer slots, pero no crea eventos en Calendar
+- `FORCE_MANUAL_REVIEW=true`: cualquier inbound no terminal va a `manual_review`
+
+### Endpoints internos útiles
+- `POST /internal/bookings/propose-slots`
+- `POST /internal/bookings/confirm`
+- `GET /internal/leads/{lead_id}`
+- `GET /internal/debug/leads/{lead_id}`
+
+### Captura y sanitización de payloads reales
+Cuando llegue el primer webhook real o el primer event insert real:
+1. Guardar el payload crudo fuera del repo
+2. Sanitizarlo con:
+```bash
+. .venv/bin/activate
+python -m talora_outreach.jobs.sanitize_fixture --input raw.json --output tests/fixtures/agentmail_message_received_real.json --kind agentmail_webhook
+```
+3. Repetir para:
+   - `agentmail_message_bounced_real.json`
+   - `google_calendar_event_insert_real.json`
+   - `google_calendar_freebusy_real.json`
+4. Correr `pytest` otra vez con esos fixtures
 
 ## 10. Schedulers sugeridos
 Mientras sea MVP, alcanza con cron.
@@ -230,6 +287,16 @@ Mientras sea MVP, alcanza con cron.
 - La firma Svix falla
 - El evento llegó, pero el payload no trae el thread esperado
 
+### Hay riesgo de doble booking
+- Revisar si `booking_attempt_token` cambió entre propuesta y confirmación
+- Confirmar que el reply hace match exacto con uno de los `proposed_slots_json`
+- Verificar que el thread no tenga ya un `calendar_event_id`
+
+### Cómo frenar rápido
+- Para cortar respuestas automáticas sin apagar el sistema: `AUTO_REPLY_ENABLED=false`
+- Para cortar altas en Calendar pero mantener clasificación: `AUTO_BOOKING_ENABLED=false`
+- Para mandar todo a revisión humana: `FORCE_MANUAL_REVIEW=true`
+
 ### OpenAI falla
 - El MVP sigue funcionando con fallback
 - Revisar `OPENAI_API_KEY`
@@ -251,3 +318,42 @@ Considerar el MVP operativo cuando se cumpla todo esto:
 - El webhook marca al menos un evento real
 - Un reply humano o bounce actualiza el lead correctamente
 - El equipo puede correr el ciclo sin tocar código
+
+## 15. Production readiness checklist
+- `pytest` completo en entorno con dependencias reales
+- al menos un fixture con payload real de `message.received`
+- al menos un fixture con payload real de `message.bounced`
+- al menos un fixture con confirmación real de slot
+- al menos un fixture con `freebusy` real
+- validación manual de `extendedProperties.private.booking_attempt_token`
+- prueba manual de replay de webhook sin duplicar side effects
+- prueba manual de `AUTO_REPLY_ENABLED=false`
+- prueba manual de `AUTO_BOOKING_ENABLED=false`
+- prueba manual de `FORCE_MANUAL_REVIEW=true`
+- piloto de `5-10` leads máximo antes de cualquier volumen mayor
+
+## 16. Secuencia exacta del piloto de 5 leads
+1. Confirmar:
+   - `AUTO_REPLY_ENABLED=true`
+   - `AUTO_BOOKING_ENABLED=true`
+   - `FORCE_MANUAL_REVIEW=false`
+2. Usar una sola inbox real y un solo Calendar real
+3. Cargar `5` leads máximo
+4. Revisar copy manualmente antes de enviar
+5. Enviar primero `1` lead, no los `5`
+6. Probar estos casos:
+   - reply interesado
+   - reply ambiguo
+   - reply no interesado
+   - confirmación exacta de slot
+7. Después de cada evento revisar:
+   - `Leads`
+   - `Threads`
+   - `Messages`
+   - `Bookings`
+   - `GET /internal/debug/leads/{lead_id}` o `jobs.debug_report`
+8. Rejugar el fixture sanitizado para simular webhook duplicado
+9. Si algo se ve raro:
+   - `AUTO_BOOKING_ENABLED=false`
+   - si sigue dudoso, `AUTO_REPLY_ENABLED=false`
+   - si sigue dudoso, `FORCE_MANUAL_REVIEW=true`

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any
 
 import httpx
@@ -112,3 +113,21 @@ class AgentMailClient:
         if not response.content:
             return {}
         return response.json()
+
+
+def extract_inbound_content(message: dict[str, Any]) -> dict[str, str]:
+    text = str(message.get("text") or message.get("body") or "").strip()
+    html = str(message.get("html") or message.get("body_html") or "").strip()
+    if not text and html:
+        text = _html_to_text(html)
+    return {
+        "raw_text": text,
+        "html": html,
+    }
+
+
+def _html_to_text(html: str) -> str:
+    collapsed = re.sub(r"<br\s*/?>", "\n", html, flags=re.IGNORECASE)
+    stripped = re.sub(r"<[^>]+>", " ", collapsed)
+    normalized = re.sub(r"\s+", " ", stripped)
+    return normalized.strip()
